@@ -205,6 +205,18 @@ class BookmarkEngine:
 
         if strict and (not isinstance(data, dict) or not isinstance(data.get('roots'), dict)):
             raise ValueError(f'书签文件结构无效: {file_path}')
+        # Chrome removes the account roots when account bookmark sync is off.
+        # This is a valid inactive store, not a corrupt local Bookmarks file.
+        empty_account = (
+            os.path.basename(file_path) == 'AccountBookmarks'
+            and isinstance(data, dict) and data.get('version') == 1
+            and data.get('roots') == {}
+            and data.get('checksum') == hashlib.md5(b'').hexdigest()
+            and data.get('checksum_sha256', hashlib.sha256(b'').hexdigest())
+                == hashlib.sha256(b'').hexdigest()
+        )
+        if empty_account:
+            return tree
         if strict:
             for root in ('bookmark_bar', 'other', 'synced'):
                 node = data['roots'].get(root)
@@ -247,7 +259,7 @@ class BookmarkEngine:
         return tree
 
     @staticmethod
-    def write_chromium(tree: BookmarkTree, target_file_path: str, start_id: int = 1) -> bool:
+    def write_chromium(tree: BookmarkTree, target_file_path: str, start_id: int = 1, strict: bool = False) -> bool:
         node_id_counter = start_id
 
         # Chromium has no menu root. Keep Firefox's menu as a named folder.
@@ -322,10 +334,12 @@ class BookmarkEngine:
             else:
                 os.rename(temp_file, target_file_path)
             return True
-        except Exception:
+        except Exception as error:
             if os.path.exists(temp_file):
                 try: os.remove(temp_file)
                 except Exception: pass
+            if strict:
+                raise OSError(f'写入书签文件失败: {target_file_path}\n{type(error).__name__}: {error}') from error
             return False
 
     @staticmethod
@@ -406,10 +420,13 @@ class BookmarkEngine:
                     pass
 
     @staticmethod
-    def write_firefox(tree: BookmarkTree, places_sqlite_path: str) -> bool:
+    def write_firefox(tree: BookmarkTree, places_sqlite_path: str, strict: bool = False) -> bool:
         if not os.path.exists(places_sqlite_path):
+            if strict:
+                raise FileNotFoundError(f'找不到目标 Firefox 书签数据库: {places_sqlite_path}')
             return False
 
+        conn = None
         try:
             conn = sqlite3.connect(places_sqlite_path, timeout=10.0)
             cur = conn.cursor()
@@ -483,10 +500,16 @@ class BookmarkEngine:
                 insert_node(ch, 2, idx)
 
             conn.commit()
-            conn.close()
             return True
-        except Exception:
+        except Exception as error:
+            if conn is not None:
+                conn.rollback()
+            if strict:
+                raise OSError(f'写入 Firefox 书签失败: {places_sqlite_path}\n{type(error).__name__}: {error}') from error
             return False
+        finally:
+            if conn is not None:
+                conn.close()
 
     @staticmethod
     def read_tree_from_browser(browser_info, profile_id: Optional[str] = None, strict: bool = False) -> BookmarkTree:
@@ -553,7 +576,7 @@ class BookmarkEngine:
             final_tree = existing_tree
 
         if browser_info.key == 'firefox':
-            return BookmarkEngine.write_firefox(final_tree, bm_path)
+            return BookmarkEngine.write_firefox(final_tree, bm_path, strict=True)
         else:
             return BookmarkEngine.write_chromium(final_tree, bm_path)
 
@@ -561,15 +584,16 @@ class BookmarkEngine:
     def write_chromium_profile(tree: BookmarkTree, bookmarks_path: str, mode: str = 'overwrite') -> bool:
         """Replace both stores, or merge new entries without moving existing ones.
 
-        Account profiles receive the source once in AccountBookmarks; the local
-        store is emptied in overwrite mode so it cannot retain old bookmarks.
+        Source bookmarks always go to the local store. Account data can be
+        discarded by Chrome when cloud sync is disabled or metadata is reset.
         All original bytes are held for rollback even when snapshots are off.
         """
         if mode not in ('overwrite', 'merge'):
             raise ValueError(f'未知的同步模式: {mode}')
         local_path, account_path = BookmarkEngine.chromium_bookmark_paths(bookmarks_path)
         paths = [local_path, account_path] if os.path.exists(account_path) else [local_path]
-        destination = account_path if account_path in paths else local_path
+        if mode == 'overwrite':
+            BookmarkEngine.require_chromium_bookmark_sync_off(bookmarks_path)
         originals = {}
         modified_paths = []
         try:
@@ -581,24 +605,28 @@ class BookmarkEngine:
                     originals[path] = None
             existing = BookmarkEngine.read_chromium_profile(bookmarks_path, strict=True)
             if mode == 'merge':
-                final_tree = BookmarkEngine.read_chromium(destination, strict=True)
+                final_tree = BookmarkEngine.read_chromium(local_path, strict=True)
                 final_tree.merge_from(tree, existing_urls={u for _, u in existing.get_all_urls()})
-                writes = {destination: final_tree}
+                writes = {local_path: final_tree}
             else:
-                writes = {path: tree if path == destination else BookmarkTree() for path in paths}
+                writes = {local_path: tree}
+                if account_path in paths:
+                    account_tree = BookmarkEngine.read_chromium(account_path, strict=True)
+                    if any(getattr(account_tree, section).children for section in ('toolbar', 'other', 'synced')):
+                        writes[account_path] = BookmarkTree()
 
             for path, expected in writes.items():
                 start_id = 1
-                if path == account_path:
-                    # IDs are shared by the local and account model in Chromium.
-                    def max_id(node):
-                        return max([int(node.get('id', 0))] + [max_id(ch) for ch in node.get('children', [])])
-                    if os.path.exists(local_path):
-                        with open(local_path, encoding='utf-8') as f:
-                            local_data = json.load(f)
-                        start_id = max(max_id(root) for root in local_data['roots'].values()) + 1
+                # IDs are shared by the local and account model in Chromium.
+                other_path = account_path if path == local_path else local_path
+                def max_id(node):
+                    return max([int(node.get('id', 0))] + [max_id(ch) for ch in node.get('children', [])])
+                if os.path.exists(other_path):
+                    with open(other_path, encoding='utf-8') as f:
+                        other_data = json.load(f)
+                    start_id = max((max_id(root) for root in other_data['roots'].values()), default=0) + 1
                 modified_paths.append(path)
-                if not BookmarkEngine.write_chromium(expected, path, start_id=start_id):
+                if not BookmarkEngine.write_chromium(expected, path, start_id=start_id, strict=True):
                     raise OSError(f'无法写入书签文件: {path}')
                 # Compare the full tree: order, titles, folder paths and duplicates.
                 actual = BookmarkEngine.read_chromium(path, strict=True)
@@ -608,19 +636,48 @@ class BookmarkEngine:
                     expected.menu.children = []
                 if BookmarkEngine.tree_signature(actual) != BookmarkEngine.tree_signature(expected):
                     raise OSError(f'写入后书签核对失败: {path}')
+            if mode == 'overwrite':
+                expected_profile = tree.clone()
+                if expected_profile.menu.children:
+                    expected_profile.other.add_child(expected_profile.menu.clone())
+                    expected_profile.menu.children = []
+                actual_profile = BookmarkEngine.read_chromium_profile(bookmarks_path, strict=True)
+                if BookmarkEngine.tree_signature(actual_profile) != BookmarkEngine.tree_signature(expected_profile):
+                    raise OSError(f'写入后账号整体书签核对失败: {bookmarks_path}')
             return True
-        except Exception:
+        except Exception as error:
+            rollback_errors = []
             for path in modified_paths:
                 original = originals[path]
-                if original is None:
-                    if os.path.exists(path):
-                        os.remove(path)
-                else:
-                    temp_path = path + f'.rollback_{os.getpid()}'
-                    with open(temp_path, 'wb') as f:
-                        f.write(original)
-                    os.replace(temp_path, path)
+                try:
+                    if original is None:
+                        if os.path.exists(path):
+                            os.remove(path)
+                    else:
+                        temp_path = path + f'.rollback_{os.getpid()}'
+                        with open(temp_path, 'wb') as f:
+                            f.write(original)
+                        os.replace(temp_path, path)
+                except Exception as rollback_error:
+                    rollback_errors.append(f'{path}: {rollback_error}')
+            if rollback_errors:
+                raise OSError(f'同步失败: {error}\n部分文件还原失败:\n' + '\n'.join(rollback_errors)) from error
             raise
+
+    @staticmethod
+    def require_chromium_bookmark_sync_off(bookmarks_path: str):
+        preferences_path = os.path.join(os.path.dirname(bookmarks_path), 'Preferences')
+        if not os.path.exists(preferences_path):
+            return
+        with open(preferences_path, encoding='utf-8') as f:
+            preferences = json.load(f)
+        sync = preferences.get('sync', {})
+        if sync.get('bookmarks') is True or sync.get('keep_everything_synced') is True:
+            raise ValueError(
+                '该账号的浏览器书签云同步仍开启，无法通过本地文件可靠地全量覆盖。'
+                '请先在该浏览器账号的同步设置中关闭“书签”同步，再完全退出浏览器并重试。'
+                '本次未修改目标书签；同步完成后重新开启云同步，云端旧书签仍可能被合并回来。'
+            )
 
     @staticmethod
     def tree_signature(tree: BookmarkTree):

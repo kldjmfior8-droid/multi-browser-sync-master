@@ -7,8 +7,10 @@ import shutil
 import tempfile
 import configparser
 import subprocess
+import time
 from typing import Dict, List, Optional, Any
 from core.bookmark_engine import BookmarkEngine
+from core.windows_processes import list_process_names
 
 class BrowserInfo:
     def __init__(self, key: str, display_name: str, exe_name: str):
@@ -112,20 +114,13 @@ class BrowserDetector:
                 pass
         return None
 
-    def get_running_process_names(self) -> set:
-        running = set()
+    def get_running_process_names(self, strict: bool = False) -> set:
         try:
-            res = subprocess.run(['tasklist', '/fo', 'csv', '/nh'], 
-                                 capture_output=True, text=True, errors='ignore', timeout=3)
-            for line in res.stdout.splitlines():
-                if line:
-                    parts = line.split(',')
-                    if parts:
-                        name = parts[0].strip('\"').lower()
-                        running.add(name)
-        except Exception:
-            pass
-        return running
+            return list_process_names()
+        except Exception as error:
+            if strict:
+                raise OSError(f'无法检查浏览器后台进程: {error}') from error
+            return set()
 
     def count_chromium_bookmarks(self, bookmarks_file: str) -> int:
         if not os.path.exists(bookmarks_file):
@@ -353,13 +348,27 @@ class BrowserDetector:
         return results
 
     def close_browser(self, exe_name: str) -> bool:
+        self.last_close_error = ''
         try:
-            if exe_name.lower() not in self.get_running_process_names():
+            if exe_name.lower() not in self.get_running_process_names(strict=True):
                 return True
-            result = subprocess.run(['taskkill', '/F', '/IM', exe_name],
-                                    capture_output=True, timeout=5)
-            return result.returncode == 0 and exe_name.lower() not in self.get_running_process_names()
-        except Exception:
+            result = subprocess.run(['taskkill', '/F', '/T', '/IM', exe_name],
+                                    capture_output=True, text=True, errors='replace', timeout=5,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            deadline = time.monotonic() + 5
+            while True:
+                if exe_name.lower() not in self.get_running_process_names(strict=True):
+                    return True
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+            self.last_close_error = f'{exe_name} 后台进程仍在运行或被其他程序重新启动'
+            if result.returncode != 0:
+                self.last_close_error += '\n' + (result.stderr.strip() or result.stdout.strip() or
+                                                 f'taskkill 返回 {result.returncode}')
+            return False
+        except Exception as error:
+            self.last_close_error = f'{type(error).__name__}: {error}'
             return False
 
     def launch_browser(self, exe_path: str, urls: Optional[List[str]] = None, profile_id: Optional[str] = None) -> bool:

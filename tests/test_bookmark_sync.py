@@ -45,7 +45,8 @@ class BookmarkSyncTests(unittest.TestCase):
     def test_overwrite_removes_old_urls_in_both_stores(self):
         self.seed_dual_store()
         self.assertTrue(self.sync())
-        self.assertEqual(BookmarkEngine.read_chromium(str(self.local)).total_urls(), 0)
+        self.assertEqual(BookmarkEngine.read_chromium(str(self.local)).total_urls(), 2)
+        self.assertEqual(BookmarkEngine.read_chromium(str(self.account)).total_urls(), 0)
         actual = BookmarkEngine.read_tree_from_browser(self.browser, 'Default')
         self.assertEqual(BookmarkEngine.tree_signature(actual), BookmarkEngine.tree_signature(self.source))
         self.assertEqual(actual.total_urls(), 2)
@@ -58,12 +59,12 @@ class BookmarkSyncTests(unittest.TestCase):
         actual = BookmarkEngine.read_tree_from_browser(self.browser, 'Default')
         self.assertEqual(BookmarkEngine.tree_signature(actual), BookmarkEngine.tree_signature(self.source))
 
-    def test_merge_preserves_local_store_and_deduplicates_across_stores(self):
+    def test_merge_preserves_account_store_and_deduplicates_across_stores(self):
         self.seed_dual_store()
-        local_bytes = self.local.read_bytes()
+        account_bytes = self.account.read_bytes()
         self.source.toolbar.children[0].add_child(BookmarkNode('已在本地', 'url', 'https://local-old.example/'))
         self.assertTrue(self.sync('merge'))
-        self.assertEqual(self.local.read_bytes(), local_bytes)
+        self.assertEqual(self.account.read_bytes(), account_bytes)
         actual = BookmarkEngine.read_tree_from_browser(self.browser, 'Default')
         self.assertEqual(actual.total_urls(), 4)
         self.assertEqual({url for _, url in actual.get_all_urls()},
@@ -132,6 +133,80 @@ class BookmarkSyncTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.sync()
         self.assertEqual(self.local.read_bytes(), before)
+
+    def empty_account_store(self):
+        self.account.write_text(json.dumps({
+            'version': 1, 'roots': {}, 'checksum': hashlib.md5(b'').hexdigest(),
+        }), encoding='utf-8')
+
+    def preferences(self, sync):
+        (self.profile / 'Preferences').write_text(json.dumps({'sync': sync}), encoding='utf-8')
+
+    def test_chrome_disabled_account_store_is_valid_and_kept_inactive(self):
+        self.empty_account_store()
+        self.preferences({'bookmarks': False, 'keep_everything_synced': False})
+        inactive_bytes = self.account.read_bytes()
+        self.assertEqual(BookmarkEngine.read_chromium(str(self.account), strict=True).total_urls(), 0)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.account.read_bytes(), inactive_bytes)
+        self.assertEqual(BookmarkEngine.tree_signature(BookmarkEngine.read_chromium(str(self.local), strict=True)),
+                         BookmarkEngine.tree_signature(self.source))
+
+    def test_empty_account_store_accepts_merge_without_activating_it(self):
+        self.empty_account_store()
+        inactive_bytes = self.account.read_bytes()
+        self.assertTrue(self.sync('merge'))
+        self.assertEqual(self.account.read_bytes(), inactive_bytes)
+        self.assertEqual(BookmarkEngine.read_tree_from_browser(self.browser).total_urls(), 2)
+
+    def test_empty_local_roots_remain_invalid(self):
+        self.empty_account_store()
+        self.local.write_bytes(self.account.read_bytes())
+        with self.assertRaises(ValueError):
+            self.sync()
+
+    def test_partial_account_roots_remain_invalid(self):
+        self.seed_dual_store()
+        data = json.loads(self.account.read_text(encoding='utf-8'))
+        del data['roots']['bookmark_bar']
+        self.account.write_text(json.dumps(data), encoding='utf-8')
+        before = self.local.read_bytes()
+        with self.assertRaises(ValueError):
+            self.sync()
+        self.assertEqual(self.local.read_bytes(), before)
+
+    def test_enabled_bookmark_cloud_sync_blocks_overwrite_before_changes(self):
+        self.seed_dual_store()
+        before = {path: path.read_bytes() for path in (self.local, self.account)}
+        for sync in ({'bookmarks': True, 'keep_everything_synced': False},
+                     {'keep_everything_synced': True}):
+            self.preferences(sync)
+            with self.assertRaisesRegex(ValueError, '云同步仍开启'):
+                self.sync()
+            for path, content in before.items():
+                self.assertEqual(path.read_bytes(), content)
+
+    def test_disabled_cloud_sync_writes_source_locally_and_clears_old_account(self):
+        self.seed_dual_store()
+        self.preferences({'bookmarks': False, 'keep_everything_synced': False})
+        self.assertTrue(self.sync())
+        self.assertEqual(BookmarkEngine.read_chromium(str(self.account)).total_urls(), 0)
+        self.assertEqual(BookmarkEngine.tree_signature(BookmarkEngine.read_chromium(str(self.local))),
+                         BookmarkEngine.tree_signature(self.source))
+
+    def test_merge_with_cloud_sync_keeps_account_bytes_and_avoids_duplicate_ids(self):
+        self.seed_dual_store()
+        self.preferences({'bookmarks': True})
+        before = self.account.read_bytes()
+        self.assertTrue(self.sync('merge'))
+        self.assertEqual(self.account.read_bytes(), before)
+        def ids(node):
+            return {node['id']}.union(*(ids(child) for child in node.get('children', [])))
+        local = json.loads(self.local.read_text(encoding='utf-8'))
+        account = json.loads(self.account.read_text(encoding='utf-8'))
+        local_ids = set().union(*(ids(root) for root in local['roots'].values()))
+        account_ids = set().union(*(ids(root) for root in account['roots'].values()))
+        self.assertFalse(local_ids & account_ids)
 
     def test_backup_and_restore_include_both_stores(self):
         self.seed_dual_store()

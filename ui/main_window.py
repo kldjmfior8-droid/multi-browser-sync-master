@@ -7,13 +7,14 @@ import webbrowser
 from typing import Dict, List, Optional, Tuple, Any
 
 import customtkinter as ctk
-from tkinter import messagebox, filedialog
+from tkinter import messagebox, filedialog, TclError
 
 from core.browser_detector import BrowserDetector, BrowserInfo
 from core.bookmark_engine import BookmarkEngine, BookmarkTree
 from core.tabs_engine import TabsEngine, OpenTab
 from core.backup_manager import BackupManager
 from core.desktop_integration import DesktopIntegration, APP_VERSION
+from core.diagnostics import create_app_logger, format_sync_failure
 
 # Set theme appearance
 ctk.set_appearance_mode("dark")
@@ -54,6 +55,13 @@ class MainWindow(ctk.CTk):
         self.detector = BrowserDetector()
         self.backup_mgr = BackupManager()
         self.browsers: Dict[str, BrowserInfo] = {}
+        self.logger = None
+        self.log_path = None
+        self.log_init_error = None
+        try:
+            self.logger, self.log_path = create_app_logger()
+        except OSError as error:
+            self.log_init_error = str(error)
 
         # Source Selection State
         self.source_key_var = ctk.StringVar(value="edge")
@@ -79,8 +87,9 @@ class MainWindow(ctk.CTk):
         # Build UI layout
         self._build_header()
         self._build_selection_area()
-        self._build_tabs_view()
         self._build_log_console()
+        self._build_tabs_view()
+        self.log(f'程序启动 v{APP_VERSION}，日志文件: {self.log_path or self.log_init_error}')
 
         self.desktop = DesktopIntegration(self, self._exit_application)
         try:
@@ -180,6 +189,11 @@ class MainWindow(ctk.CTk):
         desktop = getattr(self, 'desktop', None)
         if desktop is not None:
             desktop.stop()
+        logger = getattr(self, 'logger', None)
+        if logger is not None:
+            for handler in list(logger.handlers):
+                handler.close()
+                logger.removeHandler(handler)
         super().destroy()
 
     def _build_selection_area(self):
@@ -557,7 +571,7 @@ class MainWindow(ctk.CTk):
             border_width=1, 
             border_color=C_CONTAINER_BORDER
         )
-        bottom_frame.pack(fill="x", padx=20, pady=(5, 12))
+        bottom_frame.pack(side="bottom", fill="x", padx=20, pady=(5, 12))
 
         header_bar = ctk.CTkFrame(bottom_frame, fg_color="transparent")
         header_bar.pack(fill="x", padx=10, pady=(5, 2))
@@ -582,6 +596,13 @@ class MainWindow(ctk.CTk):
             command=self.clear_logs
         ).pack(side="right")
 
+        ctk.CTkButton(
+            header_bar, text="打开日志目录", width=100, height=20,
+            font=ctk.CTkFont(size=11), fg_color=C_BTN_SEC_BG,
+            hover_color=C_BTN_SEC_HOVER, text_color=C_BTN_SEC_TEXT,
+            command=self.open_log_directory,
+        ).pack(side="right", padx=5)
+
         self.log_text = ctk.CTkTextbox(
             bottom_frame, 
             height=65, 
@@ -592,7 +613,9 @@ class MainWindow(ctk.CTk):
         )
         self.log_text.pack(fill="both", expand=True, padx=10, pady=(0, 5))
 
-    def log(self, message: str):
+    def log(self, message: str, exc_info=None):
+        if self.logger is not None:
+            self.logger.log(40 if exc_info else 20, message, exc_info=exc_info)
         t_str = time.strftime('%H:%M:%S')
         formatted = f"[{t_str}] {message}\n"
         def _do():
@@ -604,7 +627,22 @@ class MainWindow(ctk.CTk):
         if threading.current_thread() is threading.main_thread():
             _do()
         else:
-            self.after(0, _do)
+            try:
+                self.after(0, _do)
+            except (RuntimeError, TclError):
+                pass
+
+    def open_log_directory(self):
+        if self.log_path is None:
+            messagebox.showerror("日志不可用", self.log_init_error or "未能创建日志文件")
+            return
+        os.startfile(str(self.log_path.parent))
+
+    def report_callback_exception(self, exc_type, exc_value, exc_traceback):
+        detail = f'{exc_type.__name__}: {exc_value}'
+        self.log(f'❌ 界面操作发生异常: {detail}', exc_info=(exc_type, exc_value, exc_traceback))
+        log_tip = f'\n\n详细日志：{self.log_path}' if self.log_path else ''
+        messagebox.showerror("操作失败", detail + log_tip)
 
     def set_status(self, text: str, color_tuple=C_TEXT_BLUE):
         def _do():
@@ -822,19 +860,33 @@ class MainWindow(ctk.CTk):
                 v.set(select)
 
     def close_all_running_browsers(self):
-        closed_any = False
-        for k, binfo in self.browsers.items():
-            if binfo and binfo.is_running:
-                self.log(f"正在关闭 {binfo.display_name} ({binfo.exe_name})...")
-                self.detector.close_browser(binfo.exe_name)
-                closed_any = True
-
-        time.sleep(1)
-        self.refresh_all_browsers()
-        if closed_any:
-            messagebox.showinfo("成功", "已向运行中的浏览器发送安全关闭指令并释放文件锁定！")
-        else:
-            messagebox.showinfo("提示", "当前所有浏览器均未在运行。")
+        browsers = list(self.browsers.values())
+        self.close_running_btn.configure(state='disabled')
+        def worker():
+            closed_count = 0
+            failures = []
+            try:
+                running = self.detector.get_running_process_names(strict=True)
+                for binfo in browsers:
+                    if binfo and binfo.exe_name.lower() in running:
+                        self.log(f'正在关闭 {binfo.display_name} ({binfo.exe_name}) 及后台进程...')
+                        if self.detector.close_browser(binfo.exe_name):
+                            closed_count += 1
+                        else:
+                            failures.append((binfo.display_name, self.detector.last_close_error))
+                            self.log(f'❌ 关闭失败: {binfo.display_name}: {self.detector.last_close_error}')
+            except Exception as error:
+                failures.append(('检查浏览器进程', str(error)))
+                self.log(f'❌ 关闭浏览器失败: {error}', exc_info=True)
+            def finish():
+                self.close_running_btn.configure(state='normal')
+                self.refresh_all_browsers()
+                if failures:
+                    messagebox.showwarning('部分浏览器未能关闭', format_sync_failure(closed_count, failures, self.log_path))
+                else:
+                    messagebox.showinfo('关闭完成', f'已确认 {closed_count} 个浏览器的后台进程退出。' if closed_count else '当前所有浏览器均未在运行。')
+            self.after(0, finish)
+        threading.Thread(target=worker, daemon=True).start()
 
     # ==================== Bookmarks Sync Logic ====================
 
@@ -948,7 +1000,12 @@ class MainWindow(ctk.CTk):
             messagebox.showwarning("提示", "请至少勾选一个目标同步账号！")
             return
 
-        running_names = self.detector.get_running_process_names()
+        try:
+            running_names = self.detector.get_running_process_names(strict=True)
+        except OSError as error:
+            self.log(f'❌ 同步前检查失败: {error}', exc_info=True)
+            messagebox.showerror("无法同步", str(error))
+            return
         running_browsers = {tgt_b.display_name for _, _, tgt_b, _ in targets
                             if tgt_b.exe_name.lower() in running_names}
         if running_browsers:
@@ -956,11 +1013,6 @@ class MainWindow(ctk.CTk):
             ans = messagebox.askyesno("提示：目标浏览器正在运行", msg)
             if not ans:
                 return
-            for _, _, tgt_b, _ in targets:
-                if tgt_b.exe_name.lower() in running_names:
-                    if not self.detector.close_browser(tgt_b.exe_name):
-                        messagebox.showerror("无法同步", f"{tgt_b.display_name} 未能完全退出，已停止同步。")
-                        return
 
         src_prof = next((p for p in src_browser.profiles if p['id'] == src_prof_id), None)
         src_desc = f"{src_browser.display_name} ({src_prof['name'] if src_prof else src_prof_id})"
@@ -984,7 +1036,14 @@ class MainWindow(ctk.CTk):
             success_count = 0
             fail_count = 0
             fatal_error = None
+            failures = []
             try:
+                # Close only after both user confirmations; wait for background
+                # processes before reading or writing any bookmarks.
+                for exe_name in {b.exe_name for _, _, b, _ in targets if b.display_name in running_browsers}:
+                    self.log(f'正在关闭 {exe_name} 及其后台进程，并等待进程完全退出...')
+                    if not self.detector.close_browser(exe_name):
+                        raise OSError(f'{exe_name} 未能完全退出。\n{self.detector.last_close_error}')
                 # Read the source successfully before modifying any target.
                 src_tree = BookmarkEngine.read_tree_from_browser(src_browser, profile_id=src_prof_id, strict=True)
                 if enable_backup:
@@ -998,8 +1057,8 @@ class MainWindow(ctk.CTk):
 
                 for bkey, pid, tgt_browser, tgt_prof in targets:
                     try:
-                        if tgt_browser.exe_name.lower() in self.detector.get_running_process_names():
-                            raise OSError("目标浏览器正在运行，请关闭后重新同步")
+                        if tgt_browser.exe_name.lower() in self.detector.get_running_process_names(strict=True):
+                            raise OSError(f"{tgt_browser.exe_name} 后台进程仍在运行或已重新启动。关闭窗口不代表后台进程退出，请在任务管理器中结束该浏览器的进程后重试。")
                         self.log(f"正在向 {tgt_browser.display_name} ► {tgt_prof['display_label']} 写入书签 ({mode_desc})...")
                         ok = BookmarkEngine.write_tree_to_browser(src_tree, tgt_browser, profile_id=pid, mode=mode)
                         if not ok:
@@ -1007,26 +1066,29 @@ class MainWindow(ctk.CTk):
                         self.log(f"✅ {tgt_browser.display_name} ({tgt_prof['name']}) 本地书签同步成功！")
                         success_count += 1
                     except Exception as error:
-                        self.log(f"❌ {tgt_browser.display_name} ({tgt_prof['name']}) 同步失败: {error}")
+                        reason = f'{type(error).__name__}: {error}'
+                        failures.append((f"{tgt_browser.display_name} ({tgt_prof['name']})", reason))
+                        self.log(f"❌ {tgt_browser.display_name} ({tgt_prof['name']}) 同步失败: {reason}", exc_info=True)
                         fail_count += 1
             except Exception as error:
-                fatal_error = str(error)
-                self.log(f"❌ 同步已停止: {fatal_error}")
+                fatal_error = f'{type(error).__name__}: {error}'
+                self.log(f"❌ 同步已停止: {fatal_error}", exc_info=True)
 
             def finish_ui():
                 self.sync_bm_btn.configure(state="normal")
                 self.refresh_all_browsers()
                 if fatal_error:
                     self.set_status("书签同步已停止", C_TEXT_RED)
-                    messagebox.showerror("同步已停止", fatal_error)
+                    log_tip = f'\n\n详细日志：{self.log_path}' if self.log_path else ''
+                    messagebox.showerror("同步已停止", fatal_error + log_tip)
                 elif fail_count == 0:
                     self.set_status("🎉 多账号书签同步全部成功！", C_TEXT_GREEN)
                     tip = f"快照备份已保存为: {snapshot_id}" if snapshot_id else "未创建备份"
-                    account_tip = "\n\n本次核对的是本机书签文件。浏览器自身的云同步若开启，仍可能从云端重新拉回旧书签。" if any(os.path.exists(p.get('account_bookmarks_path', '')) for _, _, _, p in targets) else ""
-                    messagebox.showinfo("同步完成", f"已成功将 {src_desc} 的书签同步到选中的 {success_count} 个目标账号中！\n\n{tip}{account_tip}")
+                    account_tip = "\n\n请保持目标账号的书签云同步关闭。重新开启后，云端旧书签仍可能被合并回来。" if mode == 'overwrite' and any(b.key != 'firefox' for _, _, b, _ in targets) else ""
+                    messagebox.showinfo("同步完成", f"已将 {src_desc} 的书签写入并核对选中的 {success_count} 个目标账号的本地书签。\n请打开目标浏览器查看结果。\n\n{tip}{account_tip}")
                 else:
                     self.set_status("书签同步部分失败", C_TEXT_RED)
-                    messagebox.showwarning("同步完成（有错误）", f"成功: {success_count} 个，失败: {fail_count} 个。详情请查看下方日志控制台。")
+                    messagebox.showwarning("同步完成（有错误）", format_sync_failure(success_count, failures, self.log_path))
             self.after(0, finish_ui)
 
         threading.Thread(target=worker, daemon=True).start()

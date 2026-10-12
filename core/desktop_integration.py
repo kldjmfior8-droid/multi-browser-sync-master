@@ -8,10 +8,12 @@ import threading
 from PIL import Image
 import pystray
 
+from core.windows_tray import WindowsTrayIcon
+
 
 APP_ID = 'MultiBrowserSyncMaster.Desktop'
 APP_NAME = '多浏览器一键同步大师'
-APP_VERSION = '1.2.2'
+APP_VERSION = '1.2.6'
 
 
 def resource_path(name):
@@ -45,7 +47,7 @@ class DesktopIntegration:
         self.window.iconbitmap(str(resource_path('app.ico')))
         with Image.open(resource_path('app.png')) as image:
             tray_image = image.convert('RGBA').copy()
-        self.icon = pystray.Icon(
+        self.icon = WindowsTrayIcon(
             APP_ID, tray_image, f'{APP_NAME} v{APP_VERSION}',
             menu=pystray.Menu(
                 pystray.MenuItem('显示主窗口', self._enqueue_show, default=True),
@@ -98,7 +100,7 @@ class DesktopIntegration:
                 if self.stopped:
                     return
             elif command == 'ready':
-                self.window.log('托盘已启用：关闭窗口可收起到托盘，右键托盘图标可退出程序。')
+                self.window.log('托盘已启用：若右下角未显示，请点“^”查看隐藏图标。关闭窗口可收起到托盘，右键图标可退出程序。')
             elif isinstance(command, tuple) and command[0] == 'error':
                 self.window.log(f'❌ 托盘图标启动失败: {command[1]}')
         if not self.stopped:
