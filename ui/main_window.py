@@ -13,7 +13,7 @@ from core.browser_detector import BrowserDetector, BrowserInfo
 from core.bookmark_engine import BookmarkEngine, BookmarkTree
 from core.tabs_engine import TabsEngine, OpenTab
 from core.backup_manager import BackupManager
-from core.desktop_integration import DesktopIntegration, APP_VERSION
+from core.desktop_integration import APP_VERSION, resource_path
 from core.diagnostics import create_app_logger, format_sync_failure
 
 # Set theme appearance
@@ -42,14 +42,30 @@ C_BTN_SEC_HOVER    = ("#cbd5e1", "#475569")
 C_BTN_SEC_TEXT     = ("#0f172a", "#f8fafc")
 
 C_TEXTBOX_BG       = ("#ffffff", "#1e293b")
+C_EDGE_HOVER       = ("#0284c7", "#075985")  # 边缘拖拽热区悬停高亮
+
+# 预览/日志分隔条：默认与限制高度（像素）
+LOG_CONSOLE_DEFAULT_H = 170  # 日志框默认高度（由原 105 调高，首屏可见更多日志行）
+LOG_CONSOLE_MIN_H     = 96   # 拖拽时日志框下限（保证状态栏 + 数行日志）
+TABVIEW_MIN_H         = 180  # 拖拽时标签区（含差异预览）保留的最小高度
 
 class MainWindow(ctk.CTk):
     def __init__(self):
         super().__init__()
 
         self.title(f"多浏览器标签与书签一键同步工具 (Multi-Browser Sync Master) v{APP_VERSION}")
-        self.geometry("1160x870")
+        # 默认窗口加高（870 → 最高 1000，按屏幕高度自适应），
+        # 让差异预览框与日志框首屏可见更多内容。
+        # 以 CTk 设计单位计算（除以窗口缩放倍率），高 DPI 缩放下也不超出屏幕。
+        try:
+            scaling = self._get_window_scaling() or 1.0
+        except Exception:
+            scaling = 1.0
+        default_h = int(max(750, min(1040, self.winfo_screenheight() / scaling - 80)))
+        self.geometry(f"1160x{default_h}")
         self.minsize(1020, 750)
+        self._ui_ready = False
+        self._last_win_size = None
 
         # Core engines
         self.detector = BrowserDetector()
@@ -89,16 +105,15 @@ class MainWindow(ctk.CTk):
         self._build_selection_area()
         self._build_log_console()
         self._build_tabs_view()
+        self.bind("<Configure>", self._on_window_configure)
         self.log(f'程序启动 v{APP_VERSION}，日志文件: {self.log_path or self.log_init_error}')
 
-        self.desktop = DesktopIntegration(self, self._exit_application)
+        # 不再启用托盘长驻：仅设置窗口图标，关闭窗口即退出程序。
         try:
-            self.desktop.start()
+            self.iconbitmap(str(resource_path('app.ico')))
         except Exception as error:
-            self.desktop.stop()
-            self.desktop = None
-            self.log(f"❌ 托盘启动失败，关闭窗口将正常退出: {error}")
-        self.protocol('WM_DELETE_WINDOW', self._close_window)
+            self.log(f"❌ 窗口图标加载失败: {error}")
+        self.protocol('WM_DELETE_WINDOW', self._exit_application)
 
         # Initial scan
         self.after(100, self.refresh_all_browsers)
@@ -131,6 +146,17 @@ class MainWindow(ctk.CTk):
         btn_box = ctk.CTkFrame(header_frame, fg_color="transparent")
         btn_box.pack(side="right")
 
+        self.help_btn = ctk.CTkButton(
+            btn_box,
+            text="❓",
+            width=36,
+            fg_color=C_BTN_SEC_BG,
+            hover_color=C_BTN_SEC_HOVER,
+            text_color=C_BTN_SEC_TEXT,
+            command=self.show_help
+        )
+        self.help_btn.pack(side="left", padx=4)
+
         self.refresh_btn = ctk.CTkButton(
             btn_box, 
             text="🔄 重新扫描", 
@@ -161,23 +187,17 @@ class MainWindow(ctk.CTk):
         )
         self.theme_btn.pack(side="left", padx=4)
 
-        ctk.CTkButton(
-            btn_box, text="收起到托盘", width=95,
-            fg_color=C_BTN_SEC_BG, hover_color=C_BTN_SEC_HOVER,
-            text_color=C_BTN_SEC_TEXT, command=self._hide_to_tray,
-        ).pack(side="left", padx=4)
-
-    def _hide_to_tray(self):
-        if self.desktop is not None:
-            self.desktop.hide_window()
+    def show_help(self):
+        """打开帮助文档"""
+        import os
+        help_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "帮助.md")
+        if os.path.exists(help_file):
+            try:
+                os.startfile(help_file)
+            except Exception:
+                messagebox.showerror("打开帮助失败", f"无法打开帮助文件：\n{help_file}")
         else:
-            self.iconify()
-
-    def _close_window(self):
-        if self.desktop is not None and self.desktop.ready.is_set():
-            self.desktop.hide_window()
-        else:
-            self._exit_application()
+            messagebox.showwarning("帮助文件不存在", f"未找到帮助文件：\n{help_file}")
 
     def _exit_application(self):
         if self.sync_bm_btn.cget('state') == 'disabled':
@@ -186,9 +206,6 @@ class MainWindow(ctk.CTk):
         self.destroy()
 
     def destroy(self):
-        desktop = getattr(self, 'desktop', None)
-        if desktop is not None:
-            desktop.stop()
         logger = getattr(self, 'logger', None)
         if logger is not None:
             for handler in list(logger.handlers):
@@ -327,6 +344,7 @@ class MainWindow(ctk.CTk):
         self._build_bookmarks_tab()
         self._build_sessions_tab()
         self._build_backups_tab()
+        self._build_edge_handles()
 
     def _build_bookmarks_tab(self):
         tab = self.tab_bookmarks
@@ -384,8 +402,8 @@ class MainWindow(ctk.CTk):
 
         self.sync_bm_btn = ctk.CTkButton(
             btn_action_box,
-            text="🚀 开始一键同步书签",
-            width=160,
+            text="🚀 一键同步书签",
+            width=130,
             height=34,
             fg_color="#10b981",
             hover_color="#059669",
@@ -403,6 +421,7 @@ class MainWindow(ctk.CTk):
             border_color=C_CONTAINER_BORDER
         )
         preview_box.pack(fill="both", expand=True, padx=10, pady=5)
+        self.bm_preview_box = preview_box
 
         self.bm_preview_text = ctk.CTkTextbox(
             preview_box, 
@@ -508,7 +527,7 @@ class MainWindow(ctk.CTk):
 
         ctk.CTkLabel(
             bar, 
-            text="安全快照记录（支持单项删除、勾选批量删除、一键清空全部备份）",
+            text="仅保留最近一次成功备份（新备份完成后替换旧备份）",
             font=ctk.CTkFont(size=13, weight="bold"),
             text_color=C_TEXT_MAIN
         ).pack(side="left", padx=5)
@@ -565,13 +584,16 @@ class MainWindow(ctk.CTk):
     def _build_log_console(self):
         bottom_frame = ctk.CTkFrame(
             self, 
-            height=105, 
+            height=LOG_CONSOLE_DEFAULT_H, 
             corner_radius=8, 
             fg_color=C_CONTAINER_BG, 
             border_width=1, 
             border_color=C_CONTAINER_BORDER
         )
         bottom_frame.pack(side="bottom", fill="x", padx=20, pady=(5, 12))
+        # 高度改由分隔条拖拽控制，内部日志框自动填满剩余空间
+        bottom_frame.pack_propagate(False)
+        self.bottom_frame = bottom_frame
 
         header_bar = ctk.CTkFrame(bottom_frame, fg_color="transparent")
         header_bar.pack(fill="x", padx=10, pady=(5, 2))
@@ -605,13 +627,122 @@ class MainWindow(ctk.CTk):
 
         self.log_text = ctk.CTkTextbox(
             bottom_frame, 
-            height=65, 
+            height=120, 
             font=ctk.CTkFont(family="Consolas", size=11),
             fg_color=C_TEXTBOX_BG,
             text_color=C_TEXT_MAIN,
             wrap="none"
         )
         self.log_text.pack(fill="both", expand=True, padx=10, pady=(0, 5))
+
+    # ==================== 预览/日志 边缘拖拽调高 ====================
+
+    def _build_edge_handles(self):
+        """差异预览框下边缘、日志框上边缘各一条隐形拖拽热区。
+
+        按住任一边缘上下拖动，两框高度此消彼长；双击恢复默认高度。
+        悬停时边缘高亮、指针变为上下箭头，提示此处可拖拽。
+        """
+        self._edge_start_y = None
+        self._edge_start_log_h = LOG_CONSOLE_DEFAULT_H
+
+        preview_edge = ctk.CTkFrame(self.bm_preview_box, height=6, corner_radius=0,
+                                    fg_color="transparent")
+        preview_edge.place(relx=0.5, rely=1.0, anchor="s", relwidth=1.0)
+        log_edge = ctk.CTkFrame(self.bottom_frame, height=6, corner_radius=0,
+                                fg_color="transparent")
+        log_edge.place(relx=0.5, rely=0.0, anchor="n", relwidth=1.0)
+        self._preview_edge = preview_edge
+        self._log_edge = log_edge
+
+        for widget in (preview_edge, log_edge):
+            self._edge_bind_recursive(widget)
+            self._edge_cursor_recursive(widget)
+
+    def _edge_bind_recursive(self, widget):
+        widget.bind("<Button-1>", self._edge_press)
+        widget.bind("<B1-Motion>", self._edge_drag)
+        widget.bind("<ButtonRelease-1>", self._edge_release)
+        widget.bind("<Double-Button-1>", self._edge_reset)
+        widget.bind("<Enter>", self._edge_enter)
+        widget.bind("<Leave>", self._edge_leave)
+        for child in widget.winfo_children():
+            self._edge_bind_recursive(child)
+
+    def _edge_cursor_recursive(self, widget):
+        try:
+            widget.configure(cursor="size_ns")
+        except Exception:
+            pass
+        for child in widget.winfo_children():
+            self._edge_cursor_recursive(child)
+
+    def _edge_of(self, widget):
+        while widget is not None:
+            if widget is getattr(self, "_preview_edge", None) or widget is getattr(self, "_log_edge", None):
+                return widget
+            widget = getattr(widget, "master", None)
+        return None
+
+    def _edge_enter(self, event):
+        edge = self._edge_of(event.widget)
+        if edge is not None:
+            edge.configure(fg_color=C_EDGE_HOVER)
+
+    def _edge_leave(self, event):
+        edge = self._edge_of(event.widget)
+        if edge is None:
+            return
+        x, y = edge.winfo_pointerxy()
+        widget = edge.winfo_containing(x, y)
+        while widget is not None:
+            if widget is edge:
+                return
+            widget = getattr(widget, "master", None)
+        edge.configure(fg_color="transparent")
+
+    def _edge_press(self, event):
+        self._edge_start_y = event.y_root
+        self._edge_start_log_h = self.bottom_frame.winfo_height()
+
+    def _edge_drag(self, event):
+        if self._edge_start_y is None:
+            return
+        self.update_idletasks()
+        chrome_h = (self.winfo_height() - self.tabview.winfo_height()
+                    - self.bottom_frame.winfo_height())
+        max_h = max(LOG_CONSOLE_MIN_H, self.winfo_height() - chrome_h - TABVIEW_MIN_H)
+        new_h = self._edge_start_log_h - (event.y_root - self._edge_start_y)
+        new_h = int(max(LOG_CONSOLE_MIN_H, min(max_h, new_h)))
+        self.bottom_frame.configure(height=new_h)
+
+    def _edge_release(self, _event=None):
+        self._edge_start_y = None
+
+    def _edge_reset(self, _event=None):
+        self.bottom_frame.configure(height=LOG_CONSOLE_DEFAULT_H)
+        self._edge_start_y = None
+
+    def _on_window_configure(self, event=None):
+        # 窗口缩小时自动压缩日志框，保住标签区（差异预览）的最小高度，
+        # 避免小窗口下预览被挤没；窗口放大时日志框保持边缘拖拽设定值。
+        if event is not None and event.widget is not self:
+            return
+        if not getattr(self, "_ui_ready", False):
+            return
+        if getattr(self, "tabview", None) is None or getattr(self, "_log_edge", None) is None:
+            return
+        size = (self.winfo_width(), self.winfo_height())
+        if size == getattr(self, "_last_win_size", None):
+            return
+        self._last_win_size = size
+        # 先刷新布局，避免读到窗口缩放前的旧高度
+        self.update_idletasks()
+        chrome_h = (self.winfo_height() - self.tabview.winfo_height()
+                    - self.bottom_frame.winfo_height())
+        max_h = int(self.winfo_height() - chrome_h - TABVIEW_MIN_H)
+        if max_h < self.bottom_frame.winfo_height():
+            self.bottom_frame.configure(height=max(LOG_CONSOLE_MIN_H, max_h))
 
     def log(self, message: str, exc_info=None):
         if self.logger is not None:
@@ -690,11 +821,13 @@ class MainWindow(ctk.CTk):
                     self.extract_source_tabs()
                     self.set_status("就绪：已刷新各浏览器最新数据与书签", C_TEXT_GREEN)
                     self.log("✅ 重新扫描完成：已更新所有浏览器及独立账号的最新书签数量与状态")
+                    self._ui_ready = True
                 self.after(0, update_ui)
             except Exception as e:
                 err_msg = str(e)
                 self.set_status(f"❌ 扫描遇到异常: {err_msg}", C_TEXT_RED)
                 self.log(f"❌ 重新扫描异常: {err_msg}")
+                self.after(0, lambda: setattr(self, "_ui_ready", True))
         threading.Thread(target=worker, daemon=True).start()
 
     def _render_source_cards(self):
@@ -963,7 +1096,7 @@ class MainWindow(ctk.CTk):
                         output_lines.append(f"     + [{title[:25]}] -> {url[:60]}")
                 output_lines.append("")
 
-            output_lines.append("✅ 比对计算完成！确认无误后请点击【🚀 开始一键同步书签】执行同步。")
+            output_lines.append("✅ 比对计算完成！确认无误后请点击【🚀 一键同步书签】执行同步。")
             full_text = "\n".join(output_lines)
             
             def update_ui():
@@ -1019,7 +1152,7 @@ class MainWindow(ctk.CTk):
         target_descs = [f"{b.display_name} ({p['name']})" for _, _, b, p in targets]
 
         mode_desc = "【全量镜像覆盖】" if mode == "overwrite" else "【增量追加合并】"
-        backup_tip = "已勾选：将在同步前自动创建安全快照备份。" if enable_backup else "⚠️ 未勾选备份：将直接执行写入！"
+        backup_tip = "已勾选：将在同步前创建快照；成功后仅保留这一次备份。" if enable_backup else "⚠️ 未勾选备份：将直接执行写入！"
         
         confirm = messagebox.askokcancel(
             "确认执行多账号书签同步", 

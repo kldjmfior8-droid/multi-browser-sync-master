@@ -15,6 +15,8 @@ htmlcov/
 # Generated packages; retain the PyInstaller .spec source.
 /build/
 /dist/
+/多浏览器一键同步大师.exe
+/_runtime/
 *.log
 *.tmp_*
 *.rollback_*

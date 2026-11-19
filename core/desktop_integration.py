@@ -13,7 +13,7 @@ from core.windows_tray import WindowsTrayIcon
 
 APP_ID = 'MultiBrowserSyncMaster.Desktop'
 APP_NAME = '多浏览器一键同步大师'
-APP_VERSION = '1.2.6'
+APP_VERSION = '1.2.8'
 
 
 def resource_path(name):

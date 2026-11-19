@@ -3,6 +3,7 @@ import shutil
 import json
 import time
 import sys
+import tempfile
 from core.bookmark_engine import BookmarkEngine
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -15,12 +16,14 @@ class BackupManager:
         else:
             self.backup_dir = backup_dir
         os.makedirs(self.backup_dir, exist_ok=True)
+        self._prune_old_backups()
 
     def create_snapshot(self, browsers: Dict[str, Any], action_name: str, source_desc: str, target_descs: List[str]) -> str:
         timestamp_str = time.strftime('%Y%m%d_%H%M%S')
-        snapshot_id = f'backup_{timestamp_str}'
+        snapshot_id = f'backup_{timestamp_str}_{time.time_ns()}'
         snapshot_path = os.path.join(self.backup_dir, snapshot_id)
-        os.makedirs(snapshot_path, exist_ok=True)
+        # Build separately so a failed backup cannot overwrite the last good one.
+        pending_path = tempfile.mkdtemp(prefix='.pending_', dir=self.backup_dir)
 
         manifest = {
             'id': snapshot_id,
@@ -31,6 +34,22 @@ class BackupManager:
             'files': {},
             'counts': {}
         }
+
+        try:
+            self._copy_snapshot_files(browsers, pending_path, manifest)
+            manifest_path = os.path.join(pending_path, 'manifest.json')
+            with open(manifest_path, 'w', encoding='utf-8') as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+            os.rename(pending_path, snapshot_path)
+        except Exception:
+            # pending_path was freshly created inside this backup directory.
+            shutil.rmtree(pending_path, ignore_errors=True)
+            raise
+
+        self._prune_old_backups(keep_snapshot_id=snapshot_id)
+        return snapshot_id
+
+    def _copy_snapshot_files(self, browsers, snapshot_path, manifest):
 
         # Backup all profiles of all installed browsers
         for key, binfo in browsers.items():
@@ -67,20 +86,14 @@ class BackupManager:
                     'absent_paths': [path for path in paths if path not in existing_paths]
                 }
 
-        # Write manifest
-        manifest_path = os.path.join(snapshot_path, 'manifest.json')
-        with open(manifest_path, 'w', encoding='utf-8') as f:
-            json.dump(manifest, f, ensure_ascii=False, indent=2)
-
-        self._prune_old_backups(keep=30)
-        return snapshot_id
-
     def list_snapshots(self) -> List[Dict[str, Any]]:
         snapshots = []
         if not os.path.exists(self.backup_dir):
             return snapshots
 
         for name in os.listdir(self.backup_dir):
+            if not name.startswith('backup_'):
+                continue
             sp_dir = os.path.join(self.backup_dir, name)
             if not os.path.isdir(sp_dir):
                 continue
@@ -182,13 +195,17 @@ class BackupManager:
         except Exception as e:
             return False, f"清空备份失败: {e}"
 
-    def _prune_old_backups(self, keep: int = 30):
-        try:
-            snapshots = self.list_snapshots()
-            if len(snapshots) > keep:
-                for old_sp in snapshots[keep:]:
-                    dpath = old_sp.get('dir_path')
-                    if dpath and os.path.exists(dpath):
-                        shutil.rmtree(dpath, ignore_errors=True)
-        except Exception:
-            pass
+    def _prune_old_backups(self, keep_snapshot_id: Optional[str] = None):
+        snapshots = self.list_snapshots()
+        if not snapshots:
+            return
+        retained_id = keep_snapshot_id or snapshots[0]['id']
+        backup_root = os.path.realpath(self.backup_dir)
+        for snapshot in snapshots:
+            if snapshot['id'] == retained_id:
+                continue
+            directory = snapshot['dir_path']
+            resolved = os.path.realpath(directory)
+            if resolved == backup_root or os.path.commonpath([backup_root, resolved]) != backup_root:
+                raise ValueError(f'备份清理路径不在备份目录内: {directory}')
+            shutil.rmtree(directory)
