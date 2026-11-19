@@ -146,17 +146,6 @@ class MainWindow(ctk.CTk):
         btn_box = ctk.CTkFrame(header_frame, fg_color="transparent")
         btn_box.pack(side="right")
 
-        self.help_btn = ctk.CTkButton(
-            btn_box,
-            text="❓",
-            width=36,
-            fg_color=C_BTN_SEC_BG,
-            hover_color=C_BTN_SEC_HOVER,
-            text_color=C_BTN_SEC_TEXT,
-            command=self.show_help
-        )
-        self.help_btn.pack(side="left", padx=4)
-
         self.refresh_btn = ctk.CTkButton(
             btn_box, 
             text="🔄 重新扫描", 
@@ -186,18 +175,6 @@ class MainWindow(ctk.CTk):
             command=self.toggle_theme
         )
         self.theme_btn.pack(side="left", padx=4)
-
-    def show_help(self):
-        """打开帮助文档"""
-        import os
-        help_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "帮助.md")
-        if os.path.exists(help_file):
-            try:
-                os.startfile(help_file)
-            except Exception:
-                messagebox.showerror("打开帮助失败", f"无法打开帮助文件：\n{help_file}")
-        else:
-            messagebox.showwarning("帮助文件不存在", f"未找到帮助文件：\n{help_file}")
 
     def _exit_application(self):
         if self.sync_bm_btn.cget('state') == 'disabled':
