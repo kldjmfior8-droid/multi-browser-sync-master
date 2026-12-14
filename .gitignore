@@ -29,3 +29,6 @@ htmlcov/
 .vscode/
 Thumbs.db
 Desktop.ini
+
+# Temporary upload scratch directory (binary chunks, not source).
+.tmp.driveupload/
